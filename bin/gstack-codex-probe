@@ -107,6 +107,23 @@ _GSTACK_CODEX_BIN="$_gstack_helper_dir"
 unset _gstack_helper _gstack_helper_dir _gstack_helper_shell
 . "$_GSTACK_CODEX_BIN/gstack-lock.sh" 2>/dev/null || gstack_lock_take() { return 2; }
 
+# --- Quota fallback ---------------------------------------------------------
+
+_gstack_codex_quota_fallback_line() {
+  # With a quota fallback model set (GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, else config
+  # outside_quota_fallback_model), /review's gstack-outside-voice passes rerun on that model
+  # (bin/gstack-outside-voice quotaFallback). Printed at runtime so the skill text stays a pointer.
+  local _m="${GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL:-}"
+  [ -n "$(printf '%s' "$_m" | tr -d '[:space:]')" ] || _m=$("$_GSTACK_CODEX_BIN/gstack-config" get outside_quota_fallback_model 2>/dev/null || true)
+  _m=$(printf '%s' "$_m" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  # Only a plain model id whose family key is set: the line must not promise a rerun gstack-outside-voice refuses.
+  case "$_m" in ''|*[!A-Za-z0-9._:/-]*) return 0 ;; esac
+  local _key
+  case "$_m" in gemini*|google/*) _key="${GEMINI_API_KEY:-}" ;; gpt-*|o[0-9]*|openai/*) _key="${OPENAI_API_KEY:-}" ;; claude*|anthropic/*) [ -n "${CLAUDECODE:-}" ] && return 0; _key="${ANTHROPIC_API_KEY:-}" ;; *) return 0 ;; esac
+  [ -n "$_key" ] || return 0
+  echo "QUOTA_FALLBACK: $_m — run /review's gstack-outside-voice pass blocks unchanged (never codex yourself); each reruns once on $_m. A status with fallback_from= ran there: log \"outside_provider\":\"api\",\"source\":\"api\",\"outside_model\":\"<its model=>\",\"fallback_from\":\"codex-cli:<reason>\"."
+}
+
 # --- Auth probe -------------------------------------------------------------
 
 _gstack_codex_auth_probe() {
@@ -489,6 +506,7 @@ _gstack_codex_probe_round_trip() {
     printf '%s\n' "$_q_lines"
     echo "HINT: Codex refused the call for this account's usage limit (Codex's line above names the reset time); the model choice is fine. Outside coverage is unavailable: gstack skips Codex for 15 minutes. Retry now: GSTACK_CODEX_PROBE_RETRY=1${_cache:+, or delete $_cache}. $_docs#codex-quota-exhausted"
     _gstack_codex_log_event "codex_quota_exhausted" 2>/dev/null || true
+    _gstack_codex_quota_fallback_line
     return 4
   fi
   _q_lines=$(printf '%s' "$_err" | grep -iE "rate.?limit|too many requests|(^|[^0-9])429([^0-9]|$)" | head -3)
@@ -597,6 +615,7 @@ _gstack_codex_probe_cache_hit() {
     echo "MODEL_QUOTA_EXHAUSTED (cached)"
     [ -n "$_detail" ] && printf '%s\n' "$_detail"
     echo "HINT: Codex refused this account's calls for its usage limit (Codex's line above names the reset time); the model choice is fine. No Codex call was made: gstack skips Codex for $(( (_c_ts + 900 - _now + 59) / 60 )) more minute(s). Retry now: GSTACK_CODEX_PROBE_RETRY=1, or delete $_cache. $_docs#codex-quota-exhausted"
+    _gstack_codex_quota_fallback_line
     return 4
   fi
   if [ "$_c_status" = "MODEL_UNUSABLE" ] && [ $((_now - _c_ts)) -lt 900 ]; then

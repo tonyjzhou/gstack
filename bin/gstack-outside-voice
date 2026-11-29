@@ -5,7 +5,7 @@
  *   gstack-outside-voice run --runner codex-cli|api|host-subagent --prompt <file> --out <file>
  *                            [--model <id>] [--result <file>] [--native-model <id>] [--fallback <runner>]
  *                            [--gate review|structured|spec|proposal|autoplan] [--timeout-ms N] [--max-tokens N] [--cwd <dir>]
- *                            [--pass <name>] [--append-diff <base>] [--show] [--json]
+ *                            [--pass <name>] [--append-diff <base>] [--quota-fallback-model <id>] [--fallback-diff <base>] [--show] [--json]
  *   gstack-outside-voice runners [--model <id>] [--json]   the runner table: capabilities and availability here
  *   gstack-outside-voice family <model-id>                  the model's family (same-family rule)
  *
@@ -24,32 +24,39 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { EXIT, exitTableHelp } from '../lib/headless-artifacts';
 import { RESULT_FORMAT_HEADER } from '../lib/autoplan-reconcile';
-import { findingsLabel, type OutsideGate } from '../lib/outside-review-result';
-import { RUNNER_IDS, createRunner, familyConflict, modelFamily, outsideStatusLine, promptOutputClash, runnerTable, selectRunner, type RunnerId } from '../lib/outside-voice-runner';
+import { classifyOutsideReview, findingsLabel, type OutsideGate } from '../lib/outside-review-result';
+import { API_KEY_NAMES, QUOTA_FALLBACK_GATES, QUOTA_FALLBACK_REASONS, RUNNER_IDS, createRunner, familyConflict, modelFamily, outsideStatusLine, promptOutputClash, runnerTable, selectRunner, type RunnerId } from '../lib/outside-voice-runner';
 import { outsideConsent } from '../lib/outside-consent';
 import { apiTimeoutMs } from '../lib/outside-voice-api';
 import { resultLine } from '../lib/result-codes';
 import { runScriptSync } from '../lib/script-invocation';
+import { readConfigKey } from '../lib/state-root';
 import { spawnSync } from '../lib/spawn-sync';
 
 const HELP = `gstack-outside-voice — one outside voice, three runners (docs/unattended.md)
 
   run --runner <r> --prompt <file> --out <file> [--model <id>] [--result <file>] [--native-model <id>]
       [--fallback <r>] [--gate review|structured|spec|proposal|autoplan] [--timeout-ms N] [--max-tokens N] [--cwd <dir>]
-      [--pass <name>] [--effort <level>] [--append-diff <base>] [--show] [--json]
+      [--pass <name>] [--effort <level>] [--append-diff <base>] [--quota-fallback-model <id>] [--fallback-diff <base>] [--show] [--json]
   runners [--model <id>] [--json]        the runner table: id, capabilities, available here
   family <model-id>                      print the model family (anthropic, openai, google, ...)
 
 Runners: codex-cli (repository review via codex exec), api (supplied-input review via
-OPENAI_API_KEY/ANTHROPIC_API_KEY; needs --model), host-subagent (binds --result from a
+OPENAI_API_KEY/ANTHROPIC_API_KEY/GEMINI_API_KEY; needs --model), host-subagent (binds --result from a
 cross-family subagent the host ran; needs --model). --max-tokens caps the api runner's output
 (Anthropic default 16384; its default time limit grows with it); a response cut off at the limit
 is unavailable (truncated). --pass names the review pass on the status line (pass=<name>);
 --effort is codex-cli's default reasoning effort, overridden by GSTACK_CODEX_EFFORT or config codex_effort;
---append-diff adds the diff from git merge-base <base> HEAD to a private copy of the prompt as
+--append-diff adds the diff from git merge-base <base> HEAD (origin/<base> for a branch name that also exists there) to a private copy of the prompt as
 repository context; --show prints the status line, the review text, then the status lines again, so a
 host that keeps only the head of a long result still sees the status. --native-model enforces the same-family
-rule. GSTACK_OUTSIDE_RUNNER names the fallback when --fallback is absent. --gate defaults to
+rule. GSTACK_OUTSIDE_RUNNER names the fallback when --fallback is absent. --quota-fallback-model
+(else GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, else config outside_quota_fallback_model) reruns a codex-cli
+review or structured pass that ended quota_exhausted (without a complete review) once on
+the api runner with that model (another family or account; never the native reviewer's family, which is
+claude under Claude Code when --native-model is absent); the record keeps fallback_from, and the status line says fallback_from=codex-cli:<reason>.
+--fallback-diff <base> (resolved the same way) appends the branch diff, taken before Codex runs, to that rerun's prompt only (the api model cannot read
+the repository, so the rerun needs it or --append-diff); a prompt built with --append-diff is reused as is. --gate defaults to
 autoplan (its INPUT receipt and gstack-findings fence) when the prompt carries gstack-autoplan's
 RESULT FORMAT, else review. Writes <out>.meta.json and prints a status line, for example
     OUTSIDE_STATUS: <status> provider=<runner> model=<id> family=<f>
@@ -95,6 +102,72 @@ function withDiff(promptFile: string, base: string, cwd: string): { file: string
   return { file, dir };
 }
 const isRunner = (v: string | undefined): v is RunnerId => !!v && (RUNNER_IDS as readonly string[]).includes(v);
+
+type RunResult = Awaited<ReturnType<ReturnType<typeof createRunner>['run']>>;
+/** The largest prompt the quota fallback sends, by family (Gemini about 1M tokens, others about 150k): a bigger one is refused, never cut or billed. */
+const fallbackPromptMaxBytes = (model: string): number => (modelFamily(model) === 'google' ? 4_000_000 : 600_000);
+/** The least time a rerun needs; with less left, the diff is not sent. */
+const FALLBACK_MIN_MS = 30_000;
+/**
+ * The diff base: for a bare branch name that exists both locally and as origin/<name>, origin/<name> (the skill's
+ * prompts diff against it, and a local branch can lag); any other ref (HEAD, main~3, a sha, origin/x) as given.
+ */
+function diffBase(base: string, cwd: string): string {
+  const has = (ref: string) => spawnSync('git', ['show-ref', '--verify', '--quiet', ref], { cwd, encoding: 'utf8', timeout: 10_000 }).status === 0;
+  // The full ref name, so a tag called origin/<base> cannot shadow the remote-tracking branch.
+  return /^[A-Za-z0-9._-][A-Za-z0-9._/-]*$/.test(base) && base !== 'HEAD' && has(`refs/heads/${base}`) && has(`refs/remotes/origin/${base}`) ? `refs/remotes/origin/${base}` : base;
+}
+/** Why the quota fallback cannot run for this model here (native family, missing key), or undefined when it can. */
+function fallbackRefusal(quotaModel: string, nativeModel?: string): string | undefined {
+  const native = nativeModel ?? (process.env.CLAUDECODE ? 'claude' : undefined);
+  const conflict = native ? familyConflict(quotaModel, native) : undefined;
+  if (conflict) return conflict;
+  const avail = createRunner('api').available({ model: quotaModel });
+  return avail.ok ? undefined : avail.reason;
+}
+
+/**
+ * One rerun of a codex-cli pass that hit the account's limit, on the api runner with the quota fallback model.
+ * Refused (the codex result is kept, with a note) when the model is in the native reviewer's family (from
+ * --native-model, else `claude` under Claude Code), its key is missing, there is no branch diff, too little time is
+ * left, the prompt is over the size cap, or the run was cancelled. The rerun writes to its own staging file, which
+ * replaces <out> only when it completes; any other outcome leaves Codex's files untouched and names the attempt.
+ */
+async function quotaFallback(prior: RunResult, o: { quotaModel: string; nativeModel?: string; prompt: { file: string } | { error: string } | null; outFile: string; cwd: string; gate: OutsideGate; maxTokens?: number; deadline: number; cancelled: () => boolean; onRunner: (r: ReturnType<typeof createRunner>) => void }): Promise<RunResult> {
+  const from = { runner: prior.runner, model: prior.model, reason: prior.reason!, ...(prior.detail ? { detail: prior.detail } : {}) };
+  const keep = (why: string): RunResult => { process.stderr.write(`gstack-outside-voice run: quota fallback to ${o.quotaModel} not run: ${why}\n`); return prior; };
+  const refusal = fallbackRefusal(o.quotaModel, o.nativeModel);
+  if (refusal) return keep(refusal);
+  // The api model has no tools: without the branch diff in its prompt it would review nothing and could still say CLEAN.
+  if (!o.prompt) return keep('no branch diff for the api model (pass --fallback-diff <base> or --append-diff <base>)');
+  if ('error' in o.prompt) return keep(o.prompt.error);
+  if (o.cancelled()) return keep('cancelled');
+  if (o.deadline - Date.now() < FALLBACK_MIN_MS) return keep(`under ${FALLBACK_MIN_MS / 1000} s left in --timeout-ms`);
+  const out = path.resolve(o.outFile);
+  const staged = path.join(path.dirname(out), `.fallback-${process.pid}-${Date.now()}.md`);
+  try {
+    const bytes = fs.statSync(o.prompt.file).size;
+    const cap = fallbackPromptMaxBytes(o.quotaModel);
+    if (bytes > cap) return keep(`prompt is ${bytes} bytes, over the ${cap}-byte fallback limit for ${o.quotaModel}`);
+    const fallback = createRunner('api');
+    o.onRunner(fallback);
+    if (o.cancelled()) return keep('cancelled');
+    process.stderr.write(`codex-cli ${from.reason}; rerunning once on ${o.quotaModel} (api runner, supplied-input review)\n`);
+    const next = await fallback.run({ promptFile: o.prompt.file, outFile: staged, model: o.quotaModel, timeoutMs: Math.max(1, o.deadline - Date.now()), cwd: o.cwd, gate: o.gate, maxTokens: o.maxTokens,
+      egress: { sink: 'outside-voice-quota-fallback', consent: `codex-cli ended ${from.reason}; outside_quota_fallback_model=${o.quotaModel} reran the pass on the api runner (${API_KEY_NAMES[modelFamily(o.quotaModel)] ?? 'API key'} configured)`, payloadClass: 'review-prompt-and-branch-diff' } });
+    if (next.status !== 'completed' || next.output === null) {
+      process.stderr.write(`gstack-outside-voice run: quota fallback to ${o.quotaModel} ended ${next.status}${next.reason ? ` (${next.reason})` : ''}; keeping the codex result\n`);
+      return { ...prior, fallback_failed: { runner: next.runner, model: next.model, status: next.status, ...(next.reason ? { reason: next.reason } : {}), ...(next.detail ? { detail: next.detail } : {}) } };
+    }
+    fs.renameSync(staged, out);
+    return { ...next, output: out, fallback_from: from };
+  } catch (e) {
+    // A file or spawn error must not turn the codex record into internal_error: Codex's files were never touched.
+    return keep(`error: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
 
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -147,6 +220,12 @@ async function main(argv: string[]): Promise<number> {
     const conflict = familyConflict(model, nativeModel);
     if (conflict) { process.stderr.write(resultLine('gstack-outside-voice run', 'MODEL_FAMILY_CONFLICT', conflict) + '\n'); status('not_run', 'reason=model_family_conflict'); return EXIT.refused; }
   }
+  // An empty flag or env value counts as unset; `gstack-config unset outside_quota_fallback_model` turns the config off.
+  const quotaModel = [flag(rest, '--quota-fallback-model'), process.env.GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, readConfigKey('outside_quota_fallback_model')].map(v => (v ?? '').trim()).find(Boolean);
+  const fallbackDiff = flag(rest, '--fallback-diff');
+  for (const [name, value] of [['--quota-fallback-model', flag(rest, '--quota-fallback-model')], ['--fallback-diff', fallbackDiff], ['--append-diff', flag(rest, '--append-diff')]] as const) {
+    if (value !== undefined && (value.trim() === '' || value.startsWith('-'))) return usage(`${name} needs a value, not ${value.trim() === '' ? 'an empty string' : value}`);
+  }
   const consent = outsideConsent({ userInvoked: false });
   if (!consent.allowed) {
     const result = { status: 'not_run', reason: 'consent_missing', runner: requested, detail: consent.lines[0] };
@@ -165,7 +244,7 @@ async function main(argv: string[]): Promise<number> {
     return EXIT.refused;
   }
   const appendBase = flag(rest, '--append-diff');
-  const prepared = appendBase === undefined ? null : withDiff(promptFile, appendBase, cwd);
+  const prepared = appendBase === undefined ? null : withDiff(promptFile, diffBase(appendBase, cwd), cwd);
   if (prepared && 'error' in prepared) {
     process.stderr.write(resultLine('gstack-outside-voice run', 'OUTSIDE_RUNNER_UNAVAILABLE', prepared.error) + '\n');
     status('unavailable', 'reason=diff_unreadable');
@@ -174,15 +253,34 @@ async function main(argv: string[]): Promise<number> {
   if (choice.note) process.stderr.write(`${choice.note}\n`);
   if (choice.runner === 'codex-cli') runScriptSync(path.join(import.meta.dir, 'gstack-codex-probe'), ['show-first-use-notice'], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 10_000 });
   const runner = createRunner(choice.runner);
-  const stop = () => runner.cancel();
+  let stopFallback: (() => void) | undefined;
+  let cancelled = false;
+  const stop = () => { cancelled = true; runner.cancel(); stopFallback?.(); };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
-  const budgetMs = Math.max(1, (timeoutMs ?? (choice.runner === 'api' ? apiTimeoutMs(maxTokens) : 300_000)) - (Date.now() - STARTED));
+  const totalMs = timeoutMs ?? (choice.runner === 'api' ? apiTimeoutMs(maxTokens) : 300_000);
+  const quotaGate = choice.runner === 'codex-cli' && QUOTA_FALLBACK_GATES.includes(gate);
+  // The diff is built only for a model that can run here (key set, not the native family); a refused one is reported at quota time.
+  const snapshotWanted = quotaGate && !!quotaModel && !fallbackRefusal(quotaModel, nativeModel);
+  // Snapshot the fallback prompt now, before Codex runs; the prompt built for --append-diff already carries the diff.
+  const fallbackPrompt = !snapshotWanted ? null : prepared ?? (fallbackDiff === undefined ? null : withDiff(promptFile, diffBase(fallbackDiff, cwd), cwd));
+  const budgetMs = Math.max(1, totalMs - (Date.now() - STARTED));
   let result: Awaited<ReturnType<typeof runner.run>>;
   try {
     result = await runner.run({ promptFile: prepared ? prepared.file : path.resolve(promptFile), outFile: path.resolve(outFile), model, timeoutMs: budgetMs, cwd, gate, maxTokens, effort, resultFile: resultFile ? path.resolve(resultFile) : undefined });
+    const quotaStop = quotaGate && !!result.reason && QUOTA_FALLBACK_REASONS.includes(result.reason);
+    // A limit that landed after Codex wrote a full review keeps that review as completed coverage (read without the stderr).
+    const codexText = quotaStop && result.output && fs.existsSync(result.output) ? fs.readFileSync(result.output, 'utf8') : '';
+    const codexRead = codexText ? classifyOutsideReview({ text: codexText, gate }) : undefined;
+    if (codexRead && (codexRead.verdict === 'clean' || codexRead.verdict === 'findings')) {
+      const { reason: limit, ...kept } = result;
+      result = { ...kept, status: 'completed', exit: 0, verdict: codexRead, detail: `Codex wrote a complete review, then hit its limit (${limit})` };
+    } else if (quotaStop && quotaModel && !cancelled) {
+      result = await quotaFallback(result, { quotaModel, nativeModel, prompt: fallbackPrompt, outFile, cwd, gate, maxTokens, deadline: STARTED + totalMs, cancelled: () => cancelled, onRunner: r => { stopFallback = () => r.cancel(); } });
+    }
   } finally {
     if (prepared) fs.rmSync(prepared.dir, { recursive: true, force: true });
+    if (fallbackPrompt && fallbackPrompt !== prepared && 'dir' in fallbackPrompt) fs.rmSync(fallbackPrompt.dir, { recursive: true, force: true });
   }
   fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true });
   fs.writeFileSync(`${path.resolve(outFile)}.meta.json`, JSON.stringify(result, null, 2) + '\n');

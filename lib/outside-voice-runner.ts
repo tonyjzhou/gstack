@@ -25,6 +25,8 @@ export { usageFromEvents };
 
 export type RunnerId = 'codex-cli' | 'api' | 'host-subagent';
 export const RUNNER_IDS: readonly RunnerId[] = ['codex-cli', 'api', 'host-subagent'];
+/** The API key variable each family the api runner can call reads (one map for the runner, the api transport and the shadow decider). */
+export const API_KEY_NAMES: Partial<Record<string, string>> = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', google: 'GEMINI_API_KEY' };
 export type ModelFamily = 'anthropic' | 'openai' | 'google' | 'xai' | 'deepseek' | 'qwen' | 'zai' | 'moonshot' | 'meta' | 'mistral' | 'minimax' | 'unknown';
 
 export interface RunnerCapabilities {
@@ -44,6 +46,8 @@ export interface RunnerRequest {
   env?: Record<string, string | undefined>;
   /** Directory of the gstack bins (gstack-codex-probe); defaults to this module's sibling bin/. */
   binDir?: string;
+  /** api: who sends and on whose consent, for the egress receipt (the quota fallback names itself here). */
+  egress?: { sink: string; consent: string; payloadClass?: string };
   /** codex-cli: the gate's default reasoning effort, resolved by gstack-codex-probe check-effort (GSTACK_CODEX_EFFORT, then config codex_effort, then this); unset keeps high. */
   effort?: string;
 }
@@ -54,6 +58,10 @@ export interface RunnerResult {
   capabilities: RunnerCapabilities; input_sha256: string; output_sha256: string | null; output: string | null;
   usage: RunnerUsage; started_at: string; ended_at: string; wall_s: number; exit: number;
   verdict?: OutsideReviewClassification; reason?: string; detail?: string;
+  /** Set on a quota fallback: the run that hit the limit, so the record names both what was asked for and what ran. */
+  fallback_from?: { runner: RunnerId; model: string | null; reason: string; detail?: string };
+  /** Set when the quota fallback ran and failed: the codex result is kept, and this names the attempt. */
+  fallback_failed?: { runner: RunnerId; model: string | null; status: RunnerStatus; reason?: string; detail?: string };
 }
 export interface OutsideRunner {
   id: RunnerId;
@@ -218,9 +226,9 @@ class ApiRunner implements OutsideRunner {
     const env = req.env ?? process.env;
     if (!req.model) return { ok: false, reason: '--model <id> is required for the api runner' };
     const family = modelFamily(req.model);
-    if (family === 'anthropic' && env.ANTHROPIC_API_KEY) return { ok: true };
-    if (family === 'openai' && env.OPENAI_API_KEY) return { ok: true };
-    return { ok: false, reason: family === 'anthropic' || family === 'openai' ? `${family.toUpperCase()}_API_KEY is not set` : `no API adapter for model family ${family}` };
+    const name = API_KEY_NAMES[family];
+    if (name && env[name]) return { ok: true };
+    return { ok: false, reason: name ? `${name} is not set` : `no API adapter for model family ${family}` };
   }
 
   cancel(): void { this.controller.abort(new Error('cancelled')); }
@@ -233,7 +241,7 @@ class ApiRunner implements OutsideRunner {
     if (!avail.ok) return finish({ ...base, status: 'unavailable', exit: 1, reason: 'runner_unavailable', detail: avail.reason }, started);
     const { callModel } = await import('./outside-voice-api');
     try {
-      const res = await callModel({ model: req.model!, prompt, timeoutMs: req.timeoutMs, env: req.env, signal: this.controller.signal, maxTokens: req.maxTokens });
+      const res = await callModel({ model: req.model!, prompt, timeoutMs: req.timeoutMs, env: req.env, signal: this.controller.signal, maxTokens: req.maxTokens, ...(req.egress ? { receipt: req.egress } : {}) });
       fs.mkdirSync(path.dirname(req.outFile), { recursive: true });
       fs.writeFileSync(req.outFile, res.text);
       const usage: RunnerUsage = { ...res.usage, usd: 'unknown' };
@@ -307,7 +315,13 @@ export function selectRunner(requested: RunnerId, req: Pick<RunnerRequest, 'env'
   return { runner: null, reason: `${requested} unavailable (${first.reason})` };
 }
 
+/** The codex-cli outcomes that rerun on the quota fallback model: the account's limit, not a transient 429 (retried on Codex). */
+export const QUOTA_FALLBACK_REASONS: readonly string[] = ['quota_exhausted'];
+/** The gates whose skill text opts in to the quota fallback; policy-bound plan-review gates never swap models. */
+export const QUOTA_FALLBACK_GATES: readonly string[] = ['review', 'structured'];
+
 export function outsideStatusLine(result: RunnerResult): string {
   const label = result.capabilities.label === 'supplied-input review' ? ' label=supplied-input-review' : '';
-  return `OUTSIDE_STATUS: ${result.status} provider=${result.runner} model=${result.model ?? 'unknown'} family=${result.family}${label}`;
+  const from = result.fallback_from ? ` fallback_from=${result.fallback_from.runner}:${result.fallback_from.reason}` : '';
+  return `OUTSIDE_STATUS: ${result.status} provider=${result.runner} model=${result.model ?? 'unknown'} family=${result.family}${label}${from}`;
 }
