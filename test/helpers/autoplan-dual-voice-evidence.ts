@@ -34,7 +34,7 @@ function block(source: string, needle: string): string {
 }
 export function loadAutoplanDualCommandContract(root: string) {
   return { probe: block(readFileSync(join(root, 'autoplan/SKILL.md'), 'utf8'), 'echo "CODEX_MODE: $_CODEX_MODE"'),
-    outside: block(readFileSync(join(root, 'autoplan/sections/ceo-phase.md'), 'utf8'), 'run-with-timeout --effort high 540 codex exec') };
+    outside: block(readFileSync(join(root, 'autoplan/sections/ceo-phase.md'), 'utf8'), 'gstack-outside-voice" run --runner codex-cli --pass ceo') };
 }
 export interface AutoplanDualEvidenceOptions {
   ownedRoots: string[];
@@ -136,8 +136,10 @@ export function autoplanDualVoiceEvidence(transcript: unknown[], options: Autopl
     // At dispatch, a fresh availability check may precede or follow the exact
     // host guard. The execution body, host guard and their order remain exact.
     // These finite stop-only forms are not a general shell normalizer.
-    const boundary = contract.indexOf('\n_REPO_ROOT=');
-    if (boundary < 0 || contract.indexOf('\n_REPO_ROOT=', boundary + 1) >= 0) return false;
+    // The body starts after the host guard: _REPO_ROOT= in the inline block (recorded runs), _OUTSIDE_TMP= in the helper block.
+    const start = contract.includes('\n_REPO_ROOT=') ? '\n_REPO_ROOT=' : '\n_OUTSIDE_TMP=';
+    const boundary = contract.indexOf(start);
+    if (boundary < 0 || contract.indexOf(start, boundary + 1) >= 0) return false;
     const harness = contract.slice(0, boundary), body = contract.slice(boundary);
     if (!actual.endsWith(body)) return false;
     const edges = actual.slice(0, -body.length).split(harness);
@@ -244,10 +246,12 @@ export function autoplanDualVoiceEvidence(transcript: unknown[], options: Autopl
           otherIdenticalCalls.has(part.id ?? part.tool_use_id)));
         for (const execution of claudeOutsideExecutions(thisExecution)) {
           if (execution.command !== outside.input.command) continue;
-          if (execution.succeeded && /^OUTSIDE_STATUS: completed provider=codex host=claude$/m.test(execution.output)) {
+          // Codex completed: gstack-outside-voice's own status line, or the inline block's line in recorded runs. A quota
+          // fallback (provider=api) is outside coverage, but not Codex, so it never sets codexVoiceFired.
+          if (execution.succeeded && /^OUTSIDE_STATUS: completed (?:provider=codex host=claude|provider=codex-cli [^\n]*\bpass=ceo)$/m.test(execution.output)) {
             result.codexAttempted = result.codexVoiceFired = true; result.outsideToolUseId = outside.id;
           } else if (!execution.background && !execution.succeeded && outside.result.error &&
-              /^(?:Codex outside review unavailable: execution failed; missing coverage\. Check the provider diagnosis above\.|Outside review unavailable: (?:empty response|review refused|missing review completion recommendation); missing coverage\.|Codex outside review unavailable: [^\n]+\. No review ran; this is missing coverage, not a pass\. Fix: [^\n]+)$/m.test(execution.output)) {
+              /^(?:OUTSIDE_STATUS: (?:unavailable|failed|timeout|unverified) provider=\S+ [^\n]*\bpass=ceo|Codex outside review unavailable: execution failed; missing coverage\. Check the provider diagnosis above\.|Outside review unavailable: (?:empty response|review refused|missing review completion recommendation); missing coverage\.|Codex outside review unavailable: [^\n]+\. No review ran; this is missing coverage, not a pass\. Fix: [^\n]+)$/m.test(execution.output)) {
             // These finite diagnostics occur only after the exact generated
             // command reaches Codex or its review validator (lib/gate-outcomes.ts
             // lines from the verdict form; the first two are pre-verdict renders). They prove an

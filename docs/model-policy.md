@@ -264,6 +264,39 @@ independent frontier default and the winning source, with `smart` and `host`
 alternatives. Inspection does not mark that notice as seen. Disabled outside
 reviews stay disabled; an unavailable model is reported, never silently replaced.
 
+### The one allowed substitution: a quota fallback
+
+A plan review never swaps its model, with one exception the user opts into.
+When `outside_quota_fallback_model` is configured (`gstack-config set
+outside_quota_fallback_model <id>`, or `GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL`),
+an autoplan outside voice that Codex refuses for the account's usage limit
+(`quota_exhausted`, not a 429 or another failure) reruns **once** on that
+model through the api runner. That covers the interactive `/autoplan` phases
+(`gstack-outside-voice --role plan-review`), which `/ap` runs. The unattended
+paths (`gstack-autoplan run`, and the host-driven `next`/`submit` loop with
+`--gate autoplan`) do not fall back yet: a fallback there must be reserved
+against the run's `--spend-cap`. The spec gate, design proposals and the
+standalone plan reviews never fall back.
+
+The rerun keeps the review honest:
+
+- It is refused for the native reviewer's family, a missing API key, a model
+  with no `lib/pricing.ts` row, too little time left, an oversized prompt, or
+  outside reviews disabled while Codex ran.
+  The interactive phases run unchanged blocks and name no native model, so
+  their fallback works under Claude Code only (it infers `claude`); other hosts
+  fail closed. A refused or failed rerun keeps the Codex record and names the
+  attempt.
+- It is a supplied-input review: the api model reads only the prompt, which
+  already carries the plan.
+- The record and the final status line name the model that ran,
+  `fallback_from=codex-cli:quota_exhausted` and `usd=<cost>`. A rerun that was
+  sent but did not complete keeps the Codex record and adds
+  `fallback_failed=<runner>:<model>:<status>` with its cost.
+- Its prompt tells the api model it cannot read the repository.
+
+`/review` uses the same fallback for its adversarial and structured passes.
+
 ## First completed outside review
 
 Policy setup and a completed review are different milestones. Install and

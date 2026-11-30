@@ -111,7 +111,7 @@ unset _gstack_helper _gstack_helper_dir _gstack_helper_shell
 
 _gstack_codex_quota_fallback_line() {
   # With a quota fallback model set (GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, else config
-  # outside_quota_fallback_model), /review's gstack-outside-voice passes rerun on that model
+  # outside_quota_fallback_model), gstack-outside-voice passes (/review, /autoplan) rerun on that model
   # (bin/gstack-outside-voice quotaFallback). Printed at runtime so the skill text stays a pointer.
   local _m="${GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL:-}"
   [ -n "$(printf '%s' "$_m" | tr -d '[:space:]')" ] || _m=$("$_GSTACK_CODEX_BIN/gstack-config" get outside_quota_fallback_model 2>/dev/null || true)
@@ -121,7 +121,8 @@ _gstack_codex_quota_fallback_line() {
   local _key
   case "$_m" in gemini*|google/*) _key="${GEMINI_API_KEY:-}" ;; gpt-*|o[0-9]*|openai/*) _key="${OPENAI_API_KEY:-}" ;; claude*|anthropic/*) [ -n "${CLAUDECODE:-}" ] && return 0; _key="${ANTHROPIC_API_KEY:-}" ;; *) return 0 ;; esac
   [ -n "$_key" ] || return 0
-  echo "QUOTA_FALLBACK: $_m — run /review's gstack-outside-voice pass blocks unchanged (never codex yourself); each reruns once on $_m. A status with fallback_from= ran there: log \"outside_provider\":\"api\",\"source\":\"api\",\"outside_model\":\"<its model=>\",\"fallback_from\":\"codex-cli:<reason>\"."
+  local _skills="/review's"; { [ -n "${CLAUDECODE:-}" ] && { [ -z "${GSTACK_ACTIVE_HOST:-}" ] || [ "${GSTACK_ACTIVE_HOST}" = claude ]; }; } && _skills="/review's and /autoplan's"
+  echo "QUOTA_FALLBACK: $_m — $_skills gstack-outside-voice pass blocks, run unchanged (never codex yourself), rerun once on $_m; a status line with fallback_from= names the model and usd= to log. Other skills have no fallback."
 }
 
 # --- Auth probe -------------------------------------------------------------

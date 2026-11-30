@@ -195,15 +195,15 @@ Use Bash \`timeout: ${gateMs}\`; show the full response in a \`tool-output\` fen
  * `OUTSIDE_STATUS: <status> ... pass=<pass>` on every outcome, so a model that rewrites the shell cannot drop the line
  * /review's Stop-hook contract (item outside-voice) reads from the Bash result.
  */
-export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string; fallbackDiffBase?: string }): string {
+export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: string; gate: 'review' | 'structured'; appendDiffBase?: string; fallbackDiffBase?: string; role?: OutsideRole }): string {
   const bin = toShellPath(ctx.paths.binDir);
   const completion = opts.gate === 'structured'
     ? `Put the filesystem boundary first. Request [P0]-[P3] severity tags and ${VERDICT_LAST_LINE}.`
     : `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`;
-  const run = `"${bin}/gstack-outside-voice" run --runner codex-cli --pass ${opts.pass} --gate ${opts.gate} --effort high --timeout-ms ${OUTSIDE_GATE_MAX_MS - OUTSIDE_CLEANUP_MS} --show${opts.appendDiffBase ? ` --append-diff ${opts.appendDiffBase}` : ''}${opts.fallbackDiffBase ? ` --fallback-diff ${opts.fallbackDiffBase}` : ''} --prompt '<prepared-prompt-file>' --out "$_OUTSIDE_TMP/review.md"`;
+  const run = `"${bin}/gstack-outside-voice" run --runner codex-cli --pass ${opts.pass} --gate ${opts.gate} --effort high --timeout-ms ${OUTSIDE_GATE_MAX_MS - OUTSIDE_CLEANUP_MS}${opts.role ? ` --role ${opts.role}` : ''} --show${opts.appendDiffBase ? ` --append-diff ${opts.appendDiffBase}` : ''}${opts.fallbackDiffBase ? ` --fallback-diff ${opts.fallbackDiffBase}` : ''} --prompt '<prepared-prompt-file>' --out "$_OUTSIDE_TMP/review.md"`;
   return `Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for \`<prepared-prompt-file>\`; never interpolate user text into shell source. ${completion}
 
-Run this block unchanged and never call \`codex\` yourself: \`gstack-outside-voice\` runs Codex, prints the review, \`VERDICT:\` and \`FINDINGS:\`, and on every outcome ends with its own \`OUTSIDE_STATUS: <status> ... pass=${opts.pass}\` line, the record the Stop check reads.
+Run this block unchanged and never call \`codex\` yourself: \`gstack-outside-voice\` runs Codex, prints the review, \`VERDICT:\` and \`FINDINGS:\`, and on every outcome ends with its own \`OUTSIDE_STATUS: <status> ... pass=${opts.pass}\` line${opts.role ? '. A Codex usage-limit stop reruns once on `outside_quota_fallback_model`, the one model swap plan reviews allow ([policy](https://github.com/garrytan/gstack/blob/main/docs/model-policy.md)); log its model=, fallback_from= and usd=' : ', the record the Stop check reads'}.
 
 \`\`\`bash
 ${[runtimeRootPrelude(ctx), outsideVoiceGuard(ctx), '_OUTSIDE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1', 'trap \'rm -r "$_OUTSIDE_TMP"\' EXIT', run].filter(Boolean).join('\n')}

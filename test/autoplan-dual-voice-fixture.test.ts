@@ -198,7 +198,7 @@ mock.module(${JSON.stringify(path.join(ROOT, 'test/helpers/session-runner.ts'))}
         const contract = loadAutoplanDualCommandContract(${JSON.stringify(ROOT)});
         // Public ACK's exact terminal execution marker from cf74
         // toolu_01VL37mje4949BYX4AzTZwyr. No provider is executed here.
-        const output = 'OUTSIDE_STATUS: completed provider=codex host=claude';
+        const output = 'OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo';
         const packet = file => [
           {id: 'probe', tool: 'Bash', input: {command: contract.probe}, output: 'CODEX_MODE: ready'},
           {id: 'native', tool: 'Agent', input: {prompt: snapshot.nativeDispatchPrompt}, output: 'INPUT: ceo ' + snapshot.sha256 + '\\nFree review output.'},

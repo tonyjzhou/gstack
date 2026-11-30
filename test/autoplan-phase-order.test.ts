@@ -182,7 +182,7 @@ describe('autoplan phase execution checkpoints', () => {
     test(`${phase} places a blocking native dispatch and its completion wait before outside review`, () => {
       const section = read(`autoplan/sections/${phase}-phase.md.tmpl`);
       const native = section.indexOf(`**{{NATIVE_LABEL}} ${phase === 'design' ? 'design' : phase === 'dx' ? 'DX' : phase === 'ceo' ? 'CEO' : 'eng'} subagent**`);
-      const outside = section.indexOf('{{OUTSIDE_INVOCATION:autoplan}}');
+      const outside = section.indexOf(`{{OUTSIDE_INVOCATION:autoplan:${phase}}}`);
       expect(native).toBeGreaterThan(-1);
       expect(native).toBeLessThan(outside);
       const dispatch = section.slice(native, outside);
@@ -353,7 +353,7 @@ describe('autoplan current implementation-plan identity', () => {
       const section = read(`autoplan/sections/${phase}-phase.md.tmpl`);
       const bind = section.indexOf("**Bind phase input:**");
       const native = section.indexOf('subagent**');
-      const outside = section.indexOf('{{OUTSIDE_INVOCATION:autoplan}}');
+      const outside = section.indexOf(`{{OUTSIDE_INVOCATION:autoplan:${phase}}}`);
       expect(bind).toBeGreaterThan(-1);
       expect(bind).toBeLessThan(native);
       expect(native).toBeLessThan(outside);

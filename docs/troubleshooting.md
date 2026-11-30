@@ -528,6 +528,16 @@ export GSTACK_CODEX_PROBE_RETRY=1   # unset it again afterwards
 rm -f ~/.gstack/.codex-model-probe  # <state root>/.codex-model-probe
 ```
 
+To keep outside coverage while the limit lasts, configure a quota fallback
+model. `/review`'s Codex passes and the interactive `/autoplan` phases then rerun
+once on it (a supplied-input review, recorded as `fallback_from=codex-cli:quota_exhausted`).
+It is the one model substitution plan reviews allow; see
+[the model policy](model-policy.md#the-one-allowed-substitution-a-quota-fallback).
+
+```bash
+gstack-config set outside_quota_fallback_model gemini-4-neon   # needs GEMINI_API_KEY
+```
+
 **Expected result.** After the reset (or after `codex login`, which changes
 the auth signature and re-probes at once), `CODEX_MODE: ready`.
 

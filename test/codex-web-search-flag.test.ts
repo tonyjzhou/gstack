@@ -76,15 +76,16 @@ describe('deprecated codex web-search flag is gone (#2525)', () => {
     }
   });
 
-  test('rendered autoplan phase sections resolve the token at every inline site', () => {
-    // The four phase bodies (and their codex invocations) are carved into
-    // autoplan/sections/*-phase.md — each generated section must carry the
-    // live flag, never the unresolved token.
+  test('rendered autoplan phase sections run Codex through gstack-outside-voice, whose runner carries the flag', () => {
+    // The four phase bodies are carved into autoplan/sections/*-phase.md. Their Codex call is the
+    // gstack-outside-voice helper (quota fallback); CodexCliRunner builds the argv with the live flag.
     for (const file of ['ceo-phase.md', 'design-phase.md', 'eng-phase.md', 'dx-phase.md']) {
       const rendered = fs.readFileSync(path.join(ROOT, 'autoplan', 'sections', file), 'utf-8');
-      expect(rendered, `${file} lost the web-search flag`).toContain(CODEX_WEB_SEARCH_FLAG);
+      expect(rendered, `${file} lost the helper invocation`).toMatch(/gstack-outside-voice" run --runner codex-cli .*--role plan-review/);
+      expect(rendered.split('\n').filter(line => /^\s*[^#]*\bcodex (exec|review)\b/.test(line))).toEqual([]);
       expect(rendered).not.toContain('{{CODEX_WEB_SEARCH_FLAG}}');
     }
+    expect(fs.readFileSync(path.join(ROOT, 'lib', 'outside-voice-runner.ts'), 'utf-8')).toContain(`'-c', 'web_search="cached"'`);
     const skeleton = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md'), 'utf-8');
     expect(skeleton).not.toContain('{{CODEX_WEB_SEARCH_FLAG}}');
   });
@@ -147,12 +148,13 @@ describe('codex frontier model flag is present', () => {
     }
   });
 
-  test('rendered autoplan phase sections resolve the model token at every inline site', () => {
+  test('rendered autoplan phase sections leave the model to the runner, which passes the selection', () => {
     for (const file of ['ceo-phase.md', 'design-phase.md', 'eng-phase.md', 'dx-phase.md']) {
       const rendered = fs.readFileSync(path.join(ROOT, 'autoplan', 'sections', file), 'utf-8');
-      expect(rendered, `${file} lost the model flag`).toContain(CODEX_MODEL_CONFIG_FLAG);
+      expect(rendered, `${file} lost the plan-review role`).toContain('--role plan-review');
       expect(rendered).not.toContain('{{CODEX_MODEL_CONFIG_FLAG}}');
     }
+    expect(fs.readFileSync(path.join(ROOT, 'lib', 'outside-voice-runner.ts'), 'utf-8')).toContain("'-c', `model=\"${selected}\"`");
   });
 });
 

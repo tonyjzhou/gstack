@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parseReceipt, RESULT_FORMAT_HEADER } from './autoplan-reconcile';
+import { outsideConsent } from './outside-consent';
 import { classifyOutsideReview, usageFromEvents, type OutsideGate, type OutsideReviewClassification, type TokenUsage } from './outside-review-result';
 
 export { usageFromEvents };
@@ -48,6 +49,8 @@ export interface RunnerRequest {
   binDir?: string;
   /** api: who sends and on whose consent, for the egress receipt (the quota fallback names itself here). */
   egress?: { sink: string; consent: string; payloadClass?: string };
+  /** codex-cli: the plan-review role (policy model) for a gate that does not imply it; autoplan and spec always carry it. */
+  role?: 'plan-review';
   /** codex-cli: the gate's default reasoning effort, resolved by gstack-codex-probe check-effort (GSTACK_CODEX_EFFORT, then config codex_effort, then this); unset keeps high. */
   effort?: string;
 }
@@ -61,7 +64,7 @@ export interface RunnerResult {
   /** Set on a quota fallback: the run that hit the limit, so the record names both what was asked for and what ran. */
   fallback_from?: { runner: RunnerId; model: string | null; reason: string; detail?: string };
   /** Set when the quota fallback ran and failed: the codex result is kept, and this names the attempt. */
-  fallback_failed?: { runner: RunnerId; model: string | null; status: RunnerStatus; reason?: string; detail?: string };
+  fallback_failed?: { runner: RunnerId; model: string | null; status: RunnerStatus; usage?: RunnerUsage; reason?: string; detail?: string };
 }
 export interface OutsideRunner {
   id: RunnerId;
@@ -161,11 +164,24 @@ class CodexCliRunner implements OutsideRunner {
     if (clash) return finish({ ...base, status: 'failed', exit: 2, reason: 'prompt_is_output', detail: clash }, started);
     const probe = path.join(req.binDir ?? DEFAULT_BIN, 'gstack-codex-probe');
     if (req.model) env.GSTACK_CODEX_MODEL = req.model;
-    const role = req.gate === 'autoplan' || req.gate === 'spec' ? ['--role', 'plan-review'] : [];
-    const select = Bun.spawnSync([probe, 'select-model', 'exec', ...(req.model ? ['--model', req.model] : []), ...role], { cwd: req.cwd, env, stdout: 'pipe', stderr: 'pipe', timeout: 60_000 });
+    const role = req.role || req.gate === 'autoplan' || req.gate === 'spec' ? ['--role', 'plan-review'] : [];
+    // An explicit plan-review role (interactive /autoplan) runs role-ready, as the inline block did: the policy selection
+    // plus its auth, sandbox and model checks, within half the deadline. Its exit 4 is the account's usage limit
+    // (cached 15 minutes), which the quota fallback reruns. Other gates select without the checks.
+    if (req.role) env._CODEX_DEADLINE = String(Math.floor((started + req.timeoutMs) / 1000));
+    const select = Bun.spawnSync(req.role
+      ? [probe, 'role-ready', 'exec', ...(req.model ? ['--model', req.model] : []), '--cwd', req.cwd]
+      : [probe, 'select-model', 'exec', ...(req.model ? ['--model', req.model] : []), ...role], { cwd: req.cwd, env, stdout: 'pipe', stderr: 'pipe', timeout: req.role ? Math.max(1, Math.min(req.timeoutMs, Math.ceil(req.timeoutMs / 2) + 30_000)) : 60_000 });
     const selOut = new TextDecoder().decode(select.stdout);
     const selected = /^CODEX_SEL: (.+)$/m.exec(selOut)?.[1]?.trim();
     const sandbox = /^CODEX_SANDBOX: (.+)$/m.exec(selOut)?.[1]?.trim();
+    // role-ready's notices (first-use policy, sandbox warnings, Codex's own limit line) reach the terminal, as before.
+    if (req.role && select.stderr.length) process.stderr.write(select.stderr);
+    if (req.role && select.exitCode === 4) {
+      // Codex's own limit lines (with the reset time), not the probe's notices and hints.
+      const said = [new TextDecoder().decode(select.stderr), selOut].join('\n').split('\n').filter(l => /usage limit|insufficient_quota|quota exceeded/i.test(l) && !/^(HINT|QUOTA_FALLBACK):/.test(l)).join(' ').slice(0, 600);
+      return finish({ ...base, status: 'unavailable', exit: 4, reason: 'quota_exhausted', detail: said || 'role-ready: the account hit its Codex usage limit' }, started);
+    }
     if (select.exitCode !== 0 || !selected || !sandbox) {
       return finish({ ...base, status: 'unavailable', exit: select.exitCode ?? 1, reason: 'model_unselected', detail: new TextDecoder().decode(select.stderr).trim() || 'select-model printed no CODEX_SEL/CODEX_SANDBOX' }, started);
     }
@@ -178,6 +194,8 @@ class CodexCliRunner implements OutsideRunner {
       }
       effort = level;
     }
+    // Consent as it stands at dispatch: role-ready's probe can take minutes, and outside reviews may be disabled meanwhile.
+    if (!outsideConsent({ userInvoked: false, env }).allowed) return finish({ ...base, model: selected, family: modelFamily(selected), status: 'unavailable', exit: 1, reason: 'consent_missing', detail: 'codex_reviews was disabled before Codex was sent the prompt' }, started);
     const eventsFile = `${req.outFile}.events.jsonl`;
     const stderrFile = `${req.outFile}.stderr`;
     const lastMessageFile = `${req.outFile}.last-message`;
@@ -193,8 +211,7 @@ class CodexCliRunner implements OutsideRunner {
     const timedOut = Date.now() - started >= req.timeoutMs && exit !== 0;
     const own = fs.existsSync(req.outFile) ? fs.readFileSync(req.outFile, 'utf8') : '';
     const last = fs.existsSync(lastMessageFile) ? fs.readFileSync(lastMessageFile, 'utf8') : '';
-    const receipt = req.gate === 'autoplan' ? /INPUT: (\S+) ([0-9a-f]{64})/.exec(prompt.toString('utf8').split(RESULT_FORMAT_HEADER).at(-1) ?? '') : null;
-    const forThisInput = (candidate: string) => candidate.trim() !== '' && (!receipt || parseReceipt(candidate, { phase: receipt[1]!, sha256: receipt[2]! }).ok);
+    const forThisInput = (candidate: string) => candidate.trim() !== '' && (req.gate !== 'autoplan' || receiptMatches(prompt.toString('utf8'), candidate));
     const ownRead = classifyOutsideReview({ text: own, gate: req.gate });
     const lastRead = classifyOutsideReview({ text: last, gate: req.gate });
     const ownMarked = forThisInput(own) && !['missing_markers', 'empty_response'].includes(ownRead.reason ?? '');
@@ -240,14 +257,22 @@ class ApiRunner implements OutsideRunner {
     const avail = this.available(req);
     if (!avail.ok) return finish({ ...base, status: 'unavailable', exit: 1, reason: 'runner_unavailable', detail: avail.reason }, started);
     const { callModel } = await import('./outside-voice-api');
+    // A cancel that landed during the import must not send the prompt.
+    if (this.controller.signal.aborted) return finish({ ...base, status: 'cancelled', exit: 1, reason: 'cancelled' }, started);
     try {
       const res = await callModel({ model: req.model!, prompt, timeoutMs: req.timeoutMs, env: req.env, signal: this.controller.signal, maxTokens: req.maxTokens, ...(req.egress ? { receipt: req.egress } : {}) });
       fs.mkdirSync(path.dirname(req.outFile), { recursive: true });
-      fs.writeFileSync(req.outFile, res.text);
+      // A private sibling renamed into place: a symlink planted at the output path is replaced, never written through,
+      // and a failed write leaves any earlier result where it was.
+      const tmp = `${req.outFile}.${process.pid}.${Date.now()}.tmp`;
+      try { fs.writeFileSync(tmp, res.text, { flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, req.outFile); }
+      finally { fs.rmSync(tmp, { force: true }); }
       const usage: RunnerUsage = { ...res.usage, usd: 'unknown' };
-      if (res.truncated) return finish({ ...base, model: res.model, family: modelFamily(res.model), status: 'unavailable', exit: 0, usage, reason: 'truncated', detail: `stopped at the output limit after ${res.usage.output_tokens ?? 'an unknown number of'} output tokens; raise --max-tokens` }, started, req.outFile);
+      // A provider that names no model version (Gemini can send modelVersion: "") ran the model asked for.
+      const ran = res.model || req.model!;
+      if (res.truncated) return finish({ ...base, model: ran, family: modelFamily(ran), status: 'unavailable', exit: 0, usage, reason: 'truncated', detail: `stopped at the output limit after ${res.usage.output_tokens ?? 'an unknown number of'} output tokens; raise --max-tokens` }, started, req.outFile);
       const { status, verdict } = classify(res.text, req.gate, { exit: 0 });
-      return finish({ ...base, model: res.model, family: modelFamily(res.model), status, exit: 0, usage, verdict, ...(verdict.reason ? { reason: verdict.reason } : {}), ...(verdict.detail ? { detail: verdict.detail } : {}) }, started, req.outFile);
+      return finish({ ...base, model: ran, family: modelFamily(ran), status, exit: 0, usage, verdict, ...(verdict.reason ? { reason: verdict.reason } : {}), ...(verdict.detail ? { detail: verdict.detail } : {}) }, started, req.outFile);
     } catch (e: any) {
       const cancelled = this.controller.signal.aborted;
       const timeout = /timeout/i.test(String(e?.message ?? e)) || e?.name === 'TimeoutError';
@@ -315,13 +340,54 @@ export function selectRunner(requested: RunnerId, req: Pick<RunnerRequest, 'env'
   return { runner: null, reason: `${requested} unavailable (${first.reason})` };
 }
 
+/**
+ * An autoplan reply answers the INPUT receipt its prompt names (after RESULT FORMAT); a prompt with no receipt line
+ * accepts any reply. CodexCliRunner binds only a reply for this input.
+ */
+export function receiptMatches(prompt: string, reply: string): boolean {
+  const receipt = /INPUT: (\S+) ([0-9a-f]{64})/.exec(prompt.split(RESULT_FORMAT_HEADER).at(-1) ?? '');
+  return !receipt || parseReceipt(reply, { phase: receipt[1]!, sha256: receipt[2]! }).ok;
+}
+
 /** The codex-cli outcomes that rerun on the quota fallback model: the account's limit, not a transient 429 (retried on Codex). */
 export const QUOTA_FALLBACK_REASONS: readonly string[] = ['quota_exhausted'];
-/** The gates whose skill text opts in to the quota fallback; policy-bound plan-review gates never swap models. */
+/**
+ * The gates that rerun on the quota fallback model. A plan review under --role plan-review (interactive /autoplan) is the
+ * one exception to the plan-review model policy, and only because the user set outside_quota_fallback_model
+ * (docs/model-policy.md). The unattended autoplan paths (the host-driven --gate autoplan and gstack-autoplan run) do not:
+ * this helper cannot reserve a call against a run's --spend-cap. spec and proposal never swap models.
+ */
 export const QUOTA_FALLBACK_GATES: readonly string[] = ['review', 'structured'];
-
+/** The fallback rerun's least time; with less left it does not start. */
+export const FALLBACK_MIN_MS = 30_000;
+/** The largest prompt the quota fallback sends, by family (Gemini about 1M tokens, others about 150k): a bigger one is refused, never cut or billed. */
+export const fallbackPromptMaxBytes = (model: string): number => (modelFamily(model) === 'google' ? 4_000_000 : 600_000);
+/** The quota fallback model: the flag, else GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, else the config value; an empty value counts as unset. */
+export function quotaFallbackModel(flagValue: string | undefined, env: Record<string, string | undefined>, configValue: string | null | undefined): string | undefined {
+  return [flagValue, env.GSTACK_OUTSIDE_QUOTA_FALLBACK_MODEL, configValue].map(v => (v ?? '').trim()).find(Boolean);
+}
+/**
+ * Why the quota fallback cannot run this model here (the native reviewer's family, a missing key), or undefined when it
+ * can. The native family comes from --native-model, else `claude` under Claude Code (no other GSTACK_ACTIVE_HOST). A plan review (requireNative) is
+ * refused when neither names it: on another host the native reviewer could share the fallback model's family.
+ */
+export function quotaFallbackRefusal(model: string, nativeModel: string | undefined, env: Record<string, string | undefined> = process.env, opts: { requireNative?: boolean } = {}): string | undefined {
+  // CLAUDECODE is inherited by child processes, so it names the native reviewer only when no other host is active.
+  const claudeHost = !!env.CLAUDECODE && (!env.GSTACK_ACTIVE_HOST || env.GSTACK_ACTIVE_HOST === 'claude');
+  const native = nativeModel ?? (claudeHost ? 'claude' : undefined);
+  if (!native && opts.requireNative) return "the native reviewer's family is unknown on this host (pass --native-model <id>), so a plan review cannot rule out a same-family fallback";
+  const conflict = native ? familyConflict(model, native) : undefined;
+  if (conflict) return conflict;
+  const avail = createRunner('api').available({ model, env });
+  return avail.ok ? undefined : avail.reason;
+}
 export function outsideStatusLine(result: RunnerResult): string {
   const label = result.capabilities.label === 'supplied-input review' ? ' label=supplied-input-review' : '';
   const from = result.fallback_from ? ` fallback_from=${result.fallback_from.runner}:${result.fallback_from.reason}` : '';
-  return `OUTSIDE_STATUS: ${result.status} provider=${result.runner} model=${result.model ?? 'unknown'} family=${result.family}${label}${from}`;
+  // A quota fallback that ran (or failed after it was sent) names itself and what it cost, on this last line the
+  // reviewer's text cannot forge: the record the skill logs.
+  const failed = result.fallback_failed ? ` fallback_failed=${result.fallback_failed.runner}:${result.fallback_failed.model ?? 'unknown'}:${result.fallback_failed.status}` : '';
+  const spent = result.fallback_from ? result.usage.usd : result.fallback_failed?.usage?.usd;
+  const usd = spent === undefined ? '' : ` usd=${spent}`;
+  return `OUTSIDE_STATUS: ${result.status} provider=${result.runner} model=${result.model ?? 'unknown'} family=${result.family}${label}${from}${failed}${usd}`;
 }

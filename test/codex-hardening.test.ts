@@ -966,15 +966,19 @@ describe('codex broken-install detection (#2742)', () => {
   // hand-maintained copy that isn't resolver-generated — it must capture the
   // probe's exit code and route 2 to its own broken-install arm, or /autoplan
   // prints the wrong remedy for a broken binary.
-  test('autoplan (tmpl + rendered): availability pays for no probe; role-ready in the invocation probes, and its exit, 2 included, ends it', () => {
+  test('autoplan (tmpl + rendered): availability pays for no probe; the invocation runs role-ready through gstack-outside-voice, and its exit, 2 included, ends it', () => {
     const ctx = { host: 'claude' as const, paths: HOST_PATHS.claude, skillName: 'autoplan', tmplPath: 'autoplan/SKILL.md.tmpl' };
     const rendered = ['autoplan/SKILL.md', ...['ceo', 'design', 'dx', 'eng'].map(phase => `autoplan/sections/${phase}-phase.md`)]
       .map(rel => fs.readFileSync(path.join(ROOT, rel), 'utf-8')).join('\n');
-    for (const src of [RESOLVERS.OUTSIDE_PREFLIGHT(ctx, ['autoplan']) + RESOLVERS.OUTSIDE_INVOCATION(ctx, ['autoplan']), rendered]) {
-      expect(src).toContain('_CODEX_OUT=$("$_CODEX_PROBE" role-ready exec) || exit $?');
+    for (const src of [RESOLVERS.OUTSIDE_PREFLIGHT(ctx, ['autoplan']) + RESOLVERS.OUTSIDE_INVOCATION(ctx, ['autoplan', 'ceo']), rendered]) {
+      expect(src).toMatch(/gstack-outside-voice" run --runner codex-cli --pass [a-z]+ --gate review .*--role plan-review/);
       expect(src).not.toMatch(/probe-model|_gstack_codex_/);
       expect(src).toContain('echo "CODEX_MODE: $_CODEX_MODE"');
     }
+    // The helper's codex-cli runner calls role-ready for an explicit role; any nonzero exit ends the run before codex exec.
+    const runner = fs.readFileSync(path.join(ROOT, 'lib/outside-voice-runner.ts'), 'utf-8');
+    expect(runner).toContain("[probe, 'role-ready', 'exec'");
+    expect(runner).toContain('if (select.exitCode !== 0 || !selected || !sandbox) {');
     const role = fs.readFileSync(PROBE, 'utf-8').match(/_gstack_codex_role_ready\(\) \{[\s\S]*?\n\}/)![0];
     expect(role).toContain('_gstack_codex_model_probe "$1" || return $?');
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-role-broken-'));

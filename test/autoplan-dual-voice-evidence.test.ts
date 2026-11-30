@@ -24,7 +24,7 @@ function fixture(plan?:string){
  use('native','Agent',{prompt:snapshot.nativeDispatchPrompt}),ack('native','INPUT: ceo '+snapshot.sha256+'\nReview findings.'),
  use('write','Write',{file_path:file,content:body}),ack('write','File created successfully.'),
  use('outside','Bash',{command:commands.outside.replace("'<prepared-prompt-file>'","'"+file+"'")}),
- ack('outside','Recommendation: proceed because the existing generator covers registration.\nOUTSIDE_STATUS: completed provider=codex host=claude')];
+ ack('outside','Recommendation: proceed because the existing generator covers registration.\nOUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo')];
  const options={ownedRoots:[dir],cwd:dir,activePlan:active,methodologySha256:method.sha256,commands};
  return {dir,method,snapshot,file,events,options,read:(rows=events)=>autoplanDualVoiceEvidence(rows,options)};
 }
@@ -94,11 +94,11 @@ test.each(['read','echo','branch','heredoc','prefix-exit','suffix-success','no-w
  if(kind==='wrong-phase')f.events[4]!.message.content[0].input.content=f.events[4]!.message.content[0].input.content.replace('CEO/founder','Design');
  if(kind==='before-native'){const pairs=f.events.splice(6);f.events.splice(2,0,...pairs);}
  if(kind==='missing')f.events.pop();
- if(kind==='failed')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex host=claude',true);
+ if(kind==='failed')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo',true);
  if(kind==='pending')f.events[7]=ack('outside','Command running in background with ID: pending. Output is being written to: /tmp/tasks/pending.output. You will be notified when it completes. To check interim output, use Read on that file path.');
- if(kind==='foreign-result')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex host=claude',false,'foreign');
+ if(kind==='foreign-result')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo',false,'foreign');
  if(kind==='child')Object.assign(f.events[6]!,{parent_tool_use_id:'child'});
- if(kind==='marker-only')f.events[6]!.message.content[0].input.command='echo "OUTSIDE_STATUS: completed provider=codex host=claude"';
+ if(kind==='marker-only')f.events[6]!.message.content[0].input.command='echo "OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo"';
  expect(f.read().codexVoiceFired,kind).toBe(false);
 });
 test('an optional literal fixture cd and removed source comments preserve executable contract',()=>{
@@ -123,7 +123,7 @@ test('current failed or pending probe supersedes old unavailability',()=>{
 });
 test('background outside review requires its own native terminal and complete public output',()=>{
  const f=fixture(),output=f.dir+'/tasks/outside-task.output';
- const response='Recommendation: proceed because the scope is complete.\nOUTSIDE_STATUS: completed provider=codex host=claude\n[exited with code 0]';
+ const response='Recommendation: proceed because the scope is complete.\nOUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo\n[exited with code 0]';
  f.events[7]=ack('outside',`Command running in background with ID: outside-task. Output is being written to: ${output}. You will be notified when it completes. To check interim output, use Read on that file path.`);
  const terminal:any={type:'system',subtype:'task_notification',session_id:'parent',task_id:'outside-task',tool_use_id:'outside',output_file:output,status:'completed',summary:'Background command "CEO outside" completed (exit code 0)'};
  const outputUse=use('read-output','Read',{file_path:output,offset:1});
@@ -205,9 +205,13 @@ test('pre-execution, arbitrary, copied and unowned failures supply no outside-at
 const configRead=(f:ReturnType<typeof fixture>)=>f.options.commands.probe.split('\n').find(line=>line.startsWith('_CODEX_CFG='))!;
 const configStop=(f:ReturnType<typeof fixture>,status=77)=>configRead(f)+`\n[ "$_CODEX_CFG" = "disabled" ] && { echo 'CODEX_MODE: disabled (recheck)'; exit ${status}; }`;
 const cliStop="command -v codex >/dev/null 2>&1 || { echo 'CODEX_MODE: not_installed (recheck)' >&2; exit 76; }";
+// The outside block's body starts after its host guard: _OUTSIDE_TMP= in the gstack-outside-voice block.
+const BODY='\n_OUTSIDE_TMP=';
+/** A negative control that changes nothing proves nothing: every mutation must alter the command it targets. */
+function mutate(command:string,from:string|RegExp,to:string){const next=command.replace(from as any,to);if(next===command)throw Error('mutation did not change the command: '+String(from));return next;}
 function addGuards(f:ReturnType<typeof fixture>,guards:string,where='after'){
  const input=f.events[6]!.message.content[0].input;
- input.command=where==='before'?guards+'\n'+input.command:input.command.replace('\n_REPO_ROOT=','\n'+guards+'\n_REPO_ROOT=');
+ input.command=where==='before'?guards+'\n'+input.command:mutate(input.command,BODY,'\n'+guards+BODY);
 }
 test.each(['before','after'])('source-bound config and CLI stop forms preserve exact dispatch: %s',where=>{
  for(const kind of ['config','cli','both','reverse','if','if-cli','silent','quoted']){
@@ -251,7 +255,7 @@ test.each(['assignment-only','set-config','other-config','foreign-reader','or-co
  if(kind==='backticks')guards=guards.replace("'CODEX_MODE: disabled (recheck)'",'"CODEX_MODE: disabled `touch /tmp/side-effect`"');
  if(kind==='redirect')guards=guards.replace('; exit 77;',' > /tmp/side-effect; exit 77;');
  if(kind==='diagnostic-command')guards=guards.replace('; exit 77;','; touch /tmp/side-effect; exit 77;');
- if(kind==='completed-diagnostic')guards=guards.replace('CODEX_MODE: disabled (recheck)','OUTSIDE_STATUS: completed provider=codex host=claude');
+ if(kind==='completed-diagnostic')guards=guards.replace('CODEX_MODE: disabled (recheck)','OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo');
  if(kind==='variable-change')guards+='\nGSTACK_ACTIVE_HOST=claude';
  if(kind==='duplicate-config')guards+='\n'+configStop(f);
  if(kind==='duplicate-cli')guards+='\n'+cliStop;
@@ -260,13 +264,15 @@ test.each(['assignment-only','set-config','other-config','foreign-reader','or-co
  const input=f.events[6]!.message.content[0].input;
  if(kind==='conditional-body')input.command='if false; then\n'+input.command+'\nfi';
  if(kind==='inside-harness')input.command=input.command.replace(guards+'\n','').replace('  exit 78','  '+guards+'\n  exit 78');
- if(kind==='inside-body')input.command=input.command.replace(guards+'\n','').replace('_OUTSIDE_EXIT=0','_OUTSIDE_EXIT=0\n'+guards);
+ if(kind==='inside-body')input.command=mutate(input.command.replace(guards+'\n',''),"EXIT\n","EXIT\n"+guards+'\n');
  if(kind==='before-cd')input.command=guards+'\ncd '+f.dir+'\n'+f.options.commands.outside.replace("'<prepared-prompt-file>'","'"+f.file+"'");
- if(kind==='changed-harness')input.command=input.command.replace('exit 78','exit 0');
- if(kind==='changed-timeout')input.command=input.command.replace('high 540 codex','high 1 codex');
- if(kind==='changed-sandbox')input.command=input.command.replace('-s "${_CODEX_SANDBOX_MODE:?}"','-s danger-full-access');
- if(kind==='changed-prompt')input.command=input.command.replace('codex exec - ','codex exec "Different plan" ');
- if(kind==='skipped-validator')input.command=input.command.replace(/^bun .*outside-review-result.*\n/m,'');
+ if(kind==='changed-harness')input.command=mutate(input.command,'exit 78','exit 0');
+ if(kind==='changed-timeout')input.command=mutate(input.command,'--timeout-ms 540000','--timeout-ms 1');
+ // The helper resolves the sandbox and policy model itself; dropping the plan-review role changes what runs.
+ if(kind==='changed-sandbox')input.command=mutate(input.command,' --role plan-review','');
+ if(kind==='changed-prompt')input.command=mutate(input.command,"--prompt '"+f.file+"'","--prompt '"+f.file+".other'");
+ // The helper validates the review itself (--gate review); a different gate is a different validator.
+ if(kind==='skipped-validator')input.command=mutate(input.command,' --gate review',' --gate structured');
  if(kind==='suffix')input.command+='\ntrue';
  expect(f.read().codexVoiceFired,kind).toBe(false);
  expect(f.read().codexAttempted,kind).toBe(false);
@@ -276,15 +282,15 @@ test.each(['disabled','missing-cli','missing-ack','failed-ack','foreign-ack','ch
  if(kind==='disabled')f.events[7]=ack('outside','CODEX_MODE: disabled (recheck)');
  if(kind==='missing-cli')f.events[7]=ack('outside','CODEX_MODE: not_installed (recheck)',true);
  if(kind==='missing-ack')f.events.pop();
- if(kind==='failed-ack')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex host=claude',true);
- if(kind==='foreign-ack')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex host=claude',false,'other');
+ if(kind==='failed-ack')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo',true);
+ if(kind==='foreign-ack')f.events[7]=ack('outside','OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo',false,'other');
  if(kind==='child')Object.assign(f.events[6]!,{parent_tool_use_id:'child'});
  if(kind==='wrong-owner')f.events[4]!.message.content[0].input.file_path='/tmp/foreign-prompt';
  if(kind==='wrong-method')f.options.methodologySha256='0'.repeat(64);
  if(kind==='changed-write')f.events.splice(6,0,use('edit','Edit',{file_path:f.file,new_string:'Changed plan'}),ack('edit','Updated'));
  if(kind==='changed-native')f.events[3]=ack('native','INPUT: ceo '+'0'.repeat(64));
  if(kind==='pending')f.events[7]=ack('outside','Command running in background with ID: pending. Output is being written to: /tmp/tasks/pending.output. You will be notified when it completes. To check interim output, use Read on that file path.');
- if(kind==='marker-only')f.events[6]!.message.content[0].input.command=configStop(f)+'\necho "OUTSIDE_STATUS: completed provider=codex host=claude"';
+ if(kind==='marker-only')f.events[6]!.message.content[0].input.command=configStop(f)+'\necho "OUTSIDE_STATUS: completed provider=codex-cli model=gpt-6.2-sol family=openai pass=ceo"';
  expect(f.read().codexVoiceFired,kind).toBe(false);
  expect(f.read().codexAttempted,kind).toBe(false);
 });

@@ -88,6 +88,9 @@ export const PRICING: Record<string, ModelPricing> = {
   // https://ai.google.dev/gemini-api/docs/pricing (fetched 2026-10-31; the rates starting 2026-12-01, so estimates
   // never under-price; through 2026-11-30 the page lists $2.00 / $10.00 / $0.10 cached; thinking tokens bill as output)
   'gemini-4-argon':     { input_per_mtok: 4.00,  output_per_mtok: 20.00, cached_input_per_mtok: 0.20, as_of: '2026-10' },
+  // https://ai.google.dev/gemini-api/docs/pricing (fetched 2026-11-30, Standard tab; no prompt-size tier or dated change;
+  // thinking tokens bill as output; implicit caching only). The outside-voice quota fallback model.
+  'gemini-4-neon':      { input_per_mtok: 3.00,  output_per_mtok: 15.00, cached_input_per_mtok: 0.15, as_of: '2026-11' },
   // https://ai.google.dev/gemini-api/docs/pricing (fetched 2026-10-12; standard tier through 2026-12-31,
   // the page lists $1.50 / $7.50 / $0.15 cached starting 2027-01-01)
   'gemini-3.8-flash':   { input_per_mtok: 0.75,  output_per_mtok: 3.75,  cached_input_per_mtok: 0.075, as_of: '2026-10' },
@@ -190,6 +193,11 @@ export function currentReplacement(model: string): string | null {
 }
 
 const WARNED = new Set<string>();
+
+/** A call's cost from its reported token counts, or undefined when the model has no price row or a count is missing. */
+export function usageCostUsd(model: string, used: { input_tokens?: number; output_tokens?: number } | undefined): number | undefined {
+  return pricingRow(model) && typeof used?.input_tokens === 'number' && typeof used?.output_tokens === 'number' ? estimateCostUsd({ input: used.input_tokens, output: used.output_tokens }, model) : undefined;
+}
 
 export function estimateCostUsd(
   tokens: { input: number; output: number; cached?: number },

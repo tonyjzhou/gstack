@@ -394,7 +394,7 @@ async function doRun(out: string, args: string[], json: boolean): Promise<number
   // Every exit after a paid call went out settles its attempt: a failure, a cancel, a refused result, or a process that died
   // mid-call (sent_at, found on the next run) settles at its usage, or its reservation when the usage is unknown. Only a call
   // refused before any request left this machine bills nothing, so its attempt stays open for the rerun.
-  const NOT_SENT = new Set(['runner_unavailable', 'cli_missing', 'model_unselected']);
+  const NOT_SENT = new Set(['runner_unavailable', 'cli_missing', 'model_unselected', 'consent_missing']);
   for (let guard = 0; guard < 40; guard++) {
     const step = withRunLock(out, () => { const r = doNext(out, rest, price); return r.gate ? claimed(out, r) : r; });
     const state = readState(out);
